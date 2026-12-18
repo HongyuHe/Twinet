@@ -35,7 +35,9 @@ func TestReferenceResetUsesAlpineCompatibleExactDeletes(t *testing.T) {
 		"ip -6 addr del 2001:db8:7::7/128 dev lo",
 		"ip addr del 10.7.0.2/24 dev veth0",
 		"ip addr del 10.7.10.2/24 dev vlan10",
+		"ip nexthop flush dev veth0",
 		"ip route flush dev veth0",
+		"ip nexthop flush dev tun6",
 		"ip -6 route flush dev tun6",
 		"ip tunnel del tun6",
 	} {
@@ -46,7 +48,10 @@ func TestReferenceResetUsesAlpineCompatibleExactDeletes(t *testing.T) {
 
 	// Execute each generated command through a small iproute2 contract
 	// harness. It accepts only Alpine-valid family-specific addr deletes,
-	// route flushes, and tunnel deletes; an invalid flush form exits 2.
+	// nexthop and route flushes, and tunnel deletes; an invalid flush form
+	// exits 2. Like the kernel with FRR's nexthop-object routes left behind by
+	// a killed zebra, it refuses a device's route flush until that device's
+	// nexthops have been flushed.
 	dir, err := os.MkdirTemp(".", ".test-mode-reset-")
 	if err != nil {
 		t.Fatal(err)
@@ -67,8 +72,13 @@ case "$*" in
   "-o -6 addr show dev vlan10") exit 0 ;;
   "addr del "*) exit 0 ;;
   "-6 addr del "*) exit 0 ;;
-  "route flush dev "*) exit 0 ;;
-  "-6 route flush dev "*) exit 0 ;;
+  "nexthop flush dev "*) : > "$RESET_LOG.nexthops-flushed.$4"; exit 0 ;;
+  "route flush dev "*)
+    [ -e "$RESET_LOG.nexthops-flushed.$4" ] && exit 0
+    echo "Failed to send flush request: Invalid argument" >&2; exit 2 ;;
+  "-6 route flush dev "*)
+    [ -e "$RESET_LOG.nexthops-flushed.$5" ] && exit 0
+    echo "Failed to send flush request: Invalid argument" >&2; exit 2 ;;
   "tunnel del tun6") exit 0 ;;
   *) echo "invalid iproute2 command: $*" >&2; exit 2 ;;
 esac

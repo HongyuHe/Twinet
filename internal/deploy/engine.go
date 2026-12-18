@@ -1896,11 +1896,39 @@ func (e *Engine) configure(ctx context.Context, d *model.Device) error {
 // configureDesired applies a pre-rendered dirty configuration. Build renders
 // once during observation, so the executable plan does not render again or
 // perform an extra marker/file survey for every untouched device.
-func (e *Engine) configureDesired(ctx context.Context, d *model.Device, state desiredDeviceState) error {
+func (e *Engine) configureDesired(ctx context.Context, d *model.Device, state desiredDeviceState) (err error) {
 	if e.Renderer == nil {
 		return nil
 	}
+	// Leaving solve mode, a router's routing is restarted onto the platform
+	// configuration. The reset of the reference's addresses and routes must
+	// happen while the routing daemons are stopped: a running zebra reinstalls
+	// the routes as they are flushed. With zebra gone, the reset deletes the
+	// device's nexthop objects and then flushes what is left (see
+	// flushNexthops).
+	//
+	// Routing is started again as soon as the platform files are in place, so
+	// the commands that follow, the daemon check among them, find it running.
+	// If anything fails while it is stopped, it is started again before the
+	// error is returned, so a failed transition never leaves a router without
+	// routing.
+	restartRouting := e.shouldForceStudentReset(d) && d.Kind == model.KindRouter
+	routingStopped := false
+	defer func() {
+		if routingStopped && err != nil {
+			if restartErr := e.restartPlatformRouting(ctx, d); restartErr != nil {
+				err = errors.Join(err, restartErr)
+			}
+		}
+	}()
 	if e.shouldForceStudentReset(d) && hasStudentConfig(d) {
+		if restartRouting {
+			// Set before the stop, which may fail half-way.
+			routingStopped = true
+			if err := e.stopPlatformRouting(ctx, d); err != nil {
+				return err
+			}
+		}
 		if err := e.resetStudentNetworkState(ctx, d); err != nil {
 			return err
 		}
@@ -1934,6 +1962,12 @@ func (e *Engine) configureDesired(ctx context.Context, d *model.Device, state de
 			return fmt.Errorf("write %s to %s: %w", path, d.ID, err)
 		}
 		e.recordMutation("copy", 1)
+	}
+	if restartRouting {
+		routingStopped = false
+		if err := e.restartPlatformRouting(ctx, d); err != nil {
+			return err
+		}
 	}
 	for index := 0; index < len(state.commands); {
 		c := state.commands[index]
@@ -1985,11 +2019,6 @@ func (e *Engine) configureDesired(ctx context.Context, d *model.Device, state de
 		e.recordMutation("command", 1)
 		index++
 	}
-	if e.shouldForceStudentReset(d) && d.Kind == model.KindRouter {
-		if err := e.restartPlatformRouting(ctx, d); err != nil {
-			return err
-		}
-	}
 	if err := e.writeConfigurationMarker(ctx, d, state.configHash); err != nil {
 		return err
 	}
@@ -2009,6 +2038,21 @@ func (e *Engine) resetStudentNetworkState(ctx context.Context, d *model.Device) 
 		}
 	}
 	return nil
+}
+
+// flushNexthops renders a command that deletes a device's kernel nexthop
+// objects, and with them every route that uses one.
+//
+// FRR installs its routes through nexthop objects (nhid), and the kernel
+// refuses to flush those routes by device ("Failed to send flush request:
+// Invalid argument"). A zebra stopped cleanly removes them itself, but one
+// that was killed leaves them behind: the containerd runtime stops FRR with
+// SIGKILL. Routing is stopped before the reset (see configureDesired), so
+// nothing reinstalls them once they are gone, and the route flush that follows
+// finds only routes it can delete. A device without nexthops succeeds
+// ("Nothing to flush"), so a failure here is real and fails the reset.
+func flushNexthops(dev string) string {
+	return "ip nexthop flush dev " + dev + " >/dev/null || exit $?"
 }
 
 // referenceNetworkResetCommands removes only facts that solve mode installed
@@ -2046,8 +2090,11 @@ func referenceNetworkResetCommands(d *model.Device) []string {
 		// reference answer in solve mode. Deleting the exact loopback address
 		// already removes its connected route; flushing lo risks kernel local
 		// defaults that platform mode never owned.
+		//
+		// The device's nexthop objects go first; see flushNexthops.
 		if iface.Name != "lo" {
 			lines = append(lines,
+				flushNexthops(iface.Name),
 				"ip route flush dev "+iface.Name+" || exit $?",
 				"ip -6 route flush dev "+iface.Name+" || exit $?")
 		}
@@ -2059,6 +2106,7 @@ func referenceNetworkResetCommands(d *model.Device) []string {
 	if d.Kind == model.KindRouter && d.L2Gateway != "" {
 		commands = append(commands, strings.Join([]string{
 			"if ip link show tun6 >/dev/null 2>&1; then",
+			"  " + flushNexthops("tun6"),
 			"  ip -6 route flush dev tun6 || exit $?",
 			"  ip tunnel del tun6 || exit $?",
 			"fi",
@@ -2068,6 +2116,31 @@ func referenceNetworkResetCommands(d *model.Device) []string {
 }
 
 func (e *Engine) restartPlatformRouting(ctx context.Context, d *model.Device) error {
+	return e.frrLifecycle(ctx, d, "restart", "/usr/lib/frr/frrinit.sh restart")
+}
+
+// stopPlatformRoutingScript stops every FRR daemon and waits for zebra to
+// exit, so that nothing reinstalls routes during the reset. watchfrr is killed
+// first: it outlives a plain stop and holds the pid lock, after which the
+// daemons can never start again (see the solve-mode restart in the renderer).
+// The pid and vty files are removed for the same reason, so the restart that
+// follows starts cleanly. The containerd runtime recognises the frrinit.sh
+// stop and runs its own stop instead, which kills the daemons outright.
+const stopPlatformRoutingScript = `for p in $(ps -ef | awk '/watchfrr/ && !/awk/ {print $1}'); do kill $p 2>/dev/null || true; done
+/usr/lib/frr/frrinit.sh stop >/dev/null 2>&1 || true
+for try in 1 2 3 4 5 6 7 8 9 10; do pidof zebra >/dev/null 2>&1 || break; sleep 0.5; done
+if pidof zebra >/dev/null 2>&1; then echo "zebra did not stop" >&2; exit 1; fi
+rm -f /var/run/frr/*.pid /var/run/frr/*.vty 2>/dev/null || true`
+
+// stopPlatformRouting stops an FRR router's routing daemons before its
+// reference state is reset; see configureDesired.
+func (e *Engine) stopPlatformRouting(ctx context.Context, d *model.Device) error {
+	return e.frrLifecycle(ctx, d, "stop", stopPlatformRoutingScript)
+}
+
+// frrLifecycle runs an FRR lifecycle script for a router, in its control
+// sidecar where it has one.
+func (e *Engine) frrLifecycle(ctx context.Context, d *model.Device, action, script string) error {
 	provider, err := nos.Resolve(d)
 	if err != nil {
 		return fmt.Errorf("resolve routing provider for %s: %w", d.ID, err)
@@ -2082,14 +2155,12 @@ func (e *Engine) restartPlatformRouting(ctx context.Context, d *model.Device) er
 	if e.usesFRRControl(d) {
 		container = FRRControlContainer(d)
 	}
-	result, err := e.Runtime.Exec(ctx, container, runtime.ExecCmd{Cmd: []string{
-		"sh", "-c", "/usr/lib/frr/frrinit.sh restart",
-	}})
+	result, err := e.Runtime.Exec(ctx, container, runtime.ExecCmd{Cmd: []string{"sh", "-c", script}})
 	if err != nil {
-		return fmt.Errorf("restart platform routing on %s: %w", d.ID, err)
+		return fmt.Errorf("%s platform routing on %s: %w", action, d.ID, err)
 	}
 	if err := result.Err(); err != nil {
-		return fmt.Errorf("restart platform routing on %s: %w", d.ID, err)
+		return fmt.Errorf("%s platform routing on %s: %w", action, d.ID, err)
 	}
 	return nil
 }
