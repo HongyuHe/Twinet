@@ -96,7 +96,7 @@ func TestSolveToPlatformStopsFRRBeforeResettingRoutes(t *testing.T) {
 	copied := runtime.index(t, router.Container, "copy /etc/frr/frr.conf")
 	restart := runtime.index(t, sidecar, "frrinit.sh restart")
 	check := runtime.index(t, sidecar, "check-daemons")
-	if !(stop < reset && reset < copied && copied < restart && restart < check) {
+	if stop >= reset || reset >= copied || copied >= restart || restart >= check {
 		t.Fatalf("want stop < reset < copy < restart < check, got %d %d %d %d %d; events:\n%s",
 			stop, reset, copied, restart, check, strings.Join(runtime.events, "\n"))
 	}
