@@ -235,13 +235,17 @@ func birdIXPPolicyMembers(top *model.Topology, localASN, ixpASN int, region stri
 	var recipients, sameRegion []int
 	for _, asn := range top.SortedASNs() {
 		as := top.ASes[asn]
-		if as == nil || asn == localASN || as.Role == model.RoleIXP || !attachedTo(top, asn, ixpASN) {
+		if as == nil || asn == localASN || as.Role == model.RoleIXP {
 			continue
 		}
-		recipients = append(recipients, asn)
+		// Every student AS of the region, attached here or not; see ixpPolicy.
 		if as.Role == model.RoleStudent && as.Region == region {
 			sameRegion = append(sameRegion, asn)
 		}
+		if !attachedTo(top, asn, ixpASN) {
+			continue
+		}
+		recipients = append(recipients, asn)
 	}
 	return recipients, sameRegion
 }

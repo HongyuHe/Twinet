@@ -579,13 +579,18 @@ func ixpPolicy(top *model.Topology, as *model.AS, exts []ext, rpki bool) string 
 			if peer == nil || asn == as.ASN || peer.Role == model.RoleIXP {
 				continue
 			}
+			// The in-region filter covers every student AS of the region, attached
+			// to this exchange or not, as the grader (ixpInRegion) defines it. In a
+			// topology where another member (e.g. a staff tier-1) relays a
+			// non-member in-region AS's routes into the exchange, filtering only on
+			// members lets those routes in.
+			if peer.Region == as.Region && peer.Role == model.RoleStudent {
+				sameRegion = append(sameRegion, asn)
+			}
 			if !attachedTo(top, asn, x.asn) {
 				continue
 			}
 			others = append(others, asn)
-			if peer.Region == as.Region && peer.Role == model.RoleStudent {
-				sameRegion = append(sameRegion, asn)
-			}
 		}
 
 		name := fmt.Sprintf("IMPORT-IXP-%d", x.asn)
