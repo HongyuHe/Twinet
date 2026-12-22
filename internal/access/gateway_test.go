@@ -2,12 +2,16 @@ package access
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -274,4 +278,88 @@ type nothingRuns struct{}
 func (nothingRuns) Shell(context.Context, string, []string, io.Reader,
 	io.Writer, io.Writer, bool, int, int) (int, error) {
 	return 1, errors.New("no such container")
+}
+
+func TestLegacyPortsBindToListenHost(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := freeLegacyBase(t, 3, 4)
+	s, err := New(Config{
+		Topology:   twoASTopology(),
+		Exec:       everythingRuns{},
+		HostKey:    signer,
+		Listen:     "127.0.0.1:0",
+		LegacyBase: base,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx) }()
+
+	for _, asn := range []int{3, 4} {
+		addr := fmt.Sprintf("127.0.0.1:%d", base+asn)
+		waitForListener(t, addr)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if len(s.listeners) != 3 {
+		t.Fatalf("got %d listeners, want 3 (main + 2 legacy)", len(s.listeners))
+	}
+	for _, ln := range s.listeners {
+		host, _, err := net.SplitHostPort(ln.Addr().String())
+		if err != nil {
+			t.Fatalf("invalid listener addr %q: %v", ln.Addr(), err)
+		}
+		if host != "127.0.0.1" {
+			t.Errorf("listener %s bound to host %q, want 127.0.0.1", ln.Addr(), host)
+		}
+	}
+}
+
+func freeLegacyBase(t *testing.T, asns ...int) int {
+	t.Helper()
+	for base := 32000; base < 40000; base += 10 {
+		var lns []net.Listener
+		ok := true
+		for _, asn := range asns {
+			ln, err := net.Listen("tcp", fmt.Sprintf(":%d", base+asn))
+			if err != nil {
+				ok = false
+				break
+			}
+			lns = append(lns, ln)
+		}
+		for _, ln := range lns {
+			_ = ln.Close()
+		}
+		if ok {
+			return base
+		}
+	}
+	t.Fatal("could not find free legacy base port")
+	return 0
+}
+
+func waitForListener(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", addr)
 }

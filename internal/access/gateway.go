@@ -31,6 +31,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -106,6 +107,9 @@ type Server struct {
 
 	listeners   []net.Listener
 	connections sync.WaitGroup
+	// acceptors counts the legacy-port accept loops. Serve waits for them to
+	// return before waiting on connections, so no Add races with that Wait.
+	acceptors sync.WaitGroup
 }
 
 // New builds a gateway.
@@ -212,18 +216,24 @@ func (s *Server) Serve(ctx context.Context) error {
 	// the AS, but it does not authorise it: the credential still decides, so a
 	// student connecting to another group's port reaches their own devices.
 	if s.cfg.LegacyBase > 0 {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil {
+			_ = ln.Close()
+			return fmt.Errorf("parse listen address %s: %w", addr, err)
+		}
 		for _, asn := range s.cfg.Topology.SortedASNs() {
 			if s.cfg.Topology.ASes[asn].Role != model.RoleStudent {
 				continue
 			}
-			p := fmt.Sprintf(":%d", s.cfg.LegacyBase+asn)
+			p := net.JoinHostPort(host, strconv.Itoa(s.cfg.LegacyBase+asn))
 			l, err := net.Listen("tcp", p)
 			if err != nil {
 				s.cfg.Logger.Warn("legacy port unavailable", "port", p, "err", err)
 				continue
 			}
 			s.listeners = append(s.listeners, l)
-			go s.accept(ctx, l)
+			s.acceptors.Add(1)
+			go func() { defer s.acceptors.Done(); s.accept(ctx, l) }()
 		}
 	}
 
@@ -235,6 +245,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	}()
 
 	s.accept(ctx, ln)
+	s.acceptors.Wait()
 	s.connections.Wait()
 	return nil
 }
